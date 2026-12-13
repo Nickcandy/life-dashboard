@@ -1,0 +1,7 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {"name": "life-dashboard", "runtimeExecutable": "python3", "runtimeArgs": ["server.py"], "port": 8787},
+    {"name": "invest-test", "url": "http://localhost:8790"}
+  ]
+}

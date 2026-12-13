@@ -1,0 +1,17 @@
+# 个人数据和密钥，不进仓库
+data/
+*.db
+*.db-*
+*.db.gz
+secrets.env
+*.env
+calendar-data.json
+checklist-state.json
+backups/
+*.bak
+# 系统 / 构建产物
+__pycache__/
+*.pyc
+.DS_Store
+menubar/*.app
+menubar/LifeBar
