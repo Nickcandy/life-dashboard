@@ -10,7 +10,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import ai
+import assistant
 import invest
+import notes
 import wechat
 from store import Store, parse_day, today
 
@@ -19,11 +21,13 @@ DB_PATH = Path(os.environ.get("LIFE_DB", ROOT / "data" / "life.db"))
 STATIC = ROOT / "static"
 STORE = Store(DB_PATH, ROOT)
 INVEST = invest.Invest(STORE, ai)
-WECHAT = wechat.WeChat(STORE, DB_PATH.parent, INVEST)
+NOTES = notes.Notes(STORE, ai)
+ASSISTANT = assistant.Assistant(STORE, INVEST, NOTES)
+WECHAT = wechat.WeChat(STORE, DB_PATH.parent, INVEST, ASSISTANT)
 
 # The single-page app answers these paths (old bookmarks included).
 APP_PATHS = {"/", "/index.html", "/app.html", "/mobile.html", "/today", "/fragment.html", "/calendar.html"}
-STATIC_FILES = {"manifest.json", "icon-180.png", "icon-512.png", "practice.js", "guitar.js", "invest.js", "year.js", "games.js"}
+STATIC_FILES = {"manifest.json", "icon-180.png", "icon-512.png", "practice.js", "guitar.js", "invest.js", "year.js", "games.js", "ask.js"}
 CONTENT_TYPES = {".js": "application/javascript; charset=utf-8", ".json": "application/manifest+json; charset=utf-8",
                  ".png": "image/png", ".html": "text/html; charset=utf-8"}
 
@@ -139,9 +143,35 @@ class Handler(BaseHTTPRequestHandler):
         if not text:
             raise ValueError("text is required")
         context = STORE.organize_context()
-        result = ai.organize(text, context)
+        if assistant.looks_like_question(text):
+            result = {"actions": [], "reply": "", "answer": ""}
+        else:
+            result = ai.organize(text, context)
+        if not result["actions"]:
+            r = ASSISTANT.ask(text, channel="web")
+            result.update(answer=r["answer"], tools=r["tools"], writes=assistant.describe_writes(r["writes"]))
         result["refs"] = {str(it["id"]): {"title": it["title"], "day": it["day"], "kind": it["kind"]} for it in context}
         return self.send_json(result)
+
+    def api_ask(self, q):
+        p = self.body()
+        text = str(p.get("text", "")).strip()[:4000]
+        if not text:
+            raise ValueError("text is required")
+        hist = [h for h in (p.get("history") or []) if isinstance(h, dict)][-10:]
+        r = ASSISTANT.ask(text, hist, channel="web")
+        return self.send_json({"answer": r["answer"], "tools": r["tools"], "seconds": r["seconds"],
+                               "writes": assistant.describe_writes(r["writes"])})
+
+    def api_notes_state(self, q):
+        return self.send_json({"state": NOTES.state(), **NOTES.stats()})
+
+    def api_notes_sync(self, q):
+        p = self.body()
+        return self.send_json(NOTES.sync(p.get("files") or [], p.get("keep")))
+
+    def api_notes_search(self, q):
+        return self.send_json(NOTES.search(q.get("q", "")))
 
     def api_ai_apply(self, q):
         p = self.body()
@@ -410,6 +440,10 @@ ROUTES = [
     (rf"/api/goals/{ID}", "PATCH", Handler.api_goal_update),
     (rf"/api/goals/{ID}", "DELETE", Handler.api_goal_delete),
     (r"/api/ai/organize", "POST", Handler.api_ai_organize),
+    (r"/api/ask", "POST", Handler.api_ask),
+    (r"/api/notes/state", "GET", Handler.api_notes_state),
+    (r"/api/notes/sync", "POST", Handler.api_notes_sync),
+    (r"/api/notes/search", "GET", Handler.api_notes_search),
     (r"/api/ai/apply", "POST", Handler.api_ai_apply),
     (r"/api/ai/summary", "POST", Handler.api_ai_summary),
     (r"/api/year", "GET", Handler.api_year),
@@ -462,5 +496,6 @@ if __name__ == "__main__":
     if WECHAT.connected():
         WECHAT.start()
     INVEST.start()
+    NOTES.embed_async()
     print(f"Life dashboard on http://{host}:{port}/")
     ThreadingHTTPServer((host, port), Handler).serve_forever()

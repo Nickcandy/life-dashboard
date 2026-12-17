@@ -6,7 +6,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HOME/Library/Application Support/life-dashboard/pull.sh"
 mkdir -p "$(dirname "$SCRIPT")"
 cp "$DIR/pull.sh" "$SCRIPT"; chmod +x "$SCRIPT"
-cp "$DIR/../invest_sync.py" "$(dirname "$SCRIPT")/"
+cp "$DIR/../invest_sync.py" "$DIR/../notes_sync.py" "$(dirname "$SCRIPT")/"
+mkdir -p "$(dirname "$SCRIPT")/cards" && cp "$DIR/../cards/sync_notes.py" "$(dirname "$SCRIPT")/cards/"
 AGENT="$HOME/Library/LaunchAgents/local.lifedashboard.backup.plist"
 cat > "$AGENT" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

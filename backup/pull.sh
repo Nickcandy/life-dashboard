@@ -17,3 +17,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$HERE/invest_sync.py" ]; then
   /usr/bin/python3 "$HERE/invest_sync.py" sync >>"$DEST/pull.log" 2>&1 || echo "$(date '+%F %T') invest sync failed" >>"$DEST/pull.log"
 fi
+# 笔记库全文 → 工作台（助理搜索用；只传改过的）
+if [ -f "$HERE/notes_sync.py" ]; then
+  /usr/bin/python3 "$HERE/notes_sync.py" >>"$DEST/pull.log" 2>&1 || echo "$(date '+%F %T') notes sync failed" >>"$DEST/pull.log"
+fi

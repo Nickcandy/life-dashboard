@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import ai
+from assistant import looks_like_question
 from store import TZ, today
 
 BASE_URL = os.environ.get("WECHAT_BASE_URL", "https://ilinkai.weixin.qq.com")
@@ -34,6 +35,8 @@ WEEKLY = os.environ.get("WECHAT_WEEKLY", "21:00")  # Sundays
 WEEKDAYS = "一二三四五六日"
 HELP = ("直接发给我想记的事就行，比如：\n"
         "「明天下午3点开会」「买酱油」「看 section 的事做完了」「今天网球很累」\n\n"
+        "也可以直接问我：「上周我睡得怎么样？」「我笔记里怎么写 Kafka 重平衡的？」「按我的规则医药 ETF 现在该怎么办？」"
+        "「把明天的会挪到周五」——我会去查你的记录、打分、投资和笔记再回答，接着追问「那上上周呢」也行。\n\n"
         "指令：今天 / 明天 / 总结 / 周报 / 投资 / 打分 7 / 撤销 / 练一下 / 帮助")
 
 
@@ -48,9 +51,10 @@ def _uin():
 
 
 class WeChat:
-    def __init__(self, store, data_dir, invest=None):
+    def __init__(self, store, data_dir, invest=None, assistant=None):
         self.store = store
         self.invest = invest
+        self.assistant = assistant
         self.path = Path(data_dir) / "wechat.json"
         self.lock = threading.RLock()
         self.state = self._load()
@@ -333,6 +337,8 @@ class WeChat:
         if not ai.enabled():
             self.store.create_entry({"text": text, "kind": "note", "day": day})
             return "记下了（AI 还没配置，先原样存成随手记）。"
+        if self.assistant and (looks_like_question(text) or self._in_chat(text)):
+            return self.ask(text)
         context = self.store.organize_context()
         refs = {it["id"]: it for it in context}
         try:
@@ -342,6 +348,8 @@ class WeChat:
             return f"AI 暂时用不了（{exc}），先原样存成随手记了。"
         actions = result["actions"]
         if not actions:
+            if self.assistant:
+                return self.ask(text)
             return result.get("answer") or result.get("reply") or "嗯？"
         applied = self.store.apply_actions(actions, day)
         self._remember_batch(actions, applied, refs)
@@ -353,6 +361,53 @@ class WeChat:
             lines.append(self.write_summary(day, force=True))
         lines.append("（回「撤销」可以撤回这次）")
         return "\n".join(lines)
+
+    def _safe_send(self, text):
+        try:
+            self.send(text)
+        except Exception:  # noqa: BLE001 — a progress note is best-effort
+            pass
+
+    def _in_chat(self, text):
+        """A short follow-up right after an assistant answer (e.g. "那上上周呢") continues the conversation."""
+        chat = self.state.get("chat") or {}
+        at = chat.get("at")
+        if not at or datetime.now(TZ) - datetime.fromisoformat(at) > timedelta(minutes=10):
+            return False
+        t = text.strip()
+        return len(t) <= 30 and t.startswith(("那", "再", "还有", "继续", "详细", "展开", "具体", "为啥", "然后", "所以", "换", "比", "跟", "和"))
+
+    def ask(self, text):
+        chat = self.state.get("chat") or {}
+        at = chat.get("at")
+        history = chat.get("history", []) if at and datetime.now(TZ) - datetime.fromisoformat(at) < timedelta(minutes=30) else []
+        timer = threading.Timer(8, lambda: self._safe_send("🔎 在查，稍等一下…"))
+        timer.start()
+        try:
+            r = self.assistant.ask(text, history, channel="wechat")
+        except ai.AIError as exc:
+            return f"AI 暂时用不了：{exc}"
+        finally:
+            timer.cancel()
+        history = (history + [{"role": "user", "content": text}, {"role": "assistant", "content": r["answer"]}])[-10:]
+        with self.lock:
+            self.state["chat"] = {"at": datetime.now(TZ).isoformat(timespec="seconds"), "history": history}
+            self._save()
+        out = r["answer"]
+        if r["writes"]:
+            batch = []
+            for w in r["writes"]:
+                if w["kind"] == "actions":
+                    batch += self._undo_items(w["actions"], w["applied"], w["refs"])
+                elif w["kind"] == "edit":
+                    batch.append({"undo": "restore_item", "id": w["id"], "prev": w["prev"]})
+                elif w["kind"] == "scores":
+                    batch.append({"undo": "restore_scores", "day": w["day"], "prev": w["prev"]})
+            with self.lock:
+                self.state["last_batch"] = batch
+                self._save()
+            out += "\n（回「撤销」可以撤回这次的改动）"
+        return out
 
     def _evening_window(self):
         sent_at = self.state.get("evening_sent_at")
@@ -399,6 +454,13 @@ class WeChat:
         return f"{'感想' if a.get('kind') == 'reflection' else '随手记'}：{a['text']}"
 
     def _remember_batch(self, actions, applied, refs):
+        batch = self._undo_items(actions, applied, refs)
+        with self.lock:
+            self.state["last_batch"] = batch
+            self._save()
+
+    @staticmethod
+    def _undo_items(actions, applied, refs):
         batch = []
         for a, row in zip(actions, applied):
             op = a["op"]
@@ -412,9 +474,7 @@ class WeChat:
                 batch.append({"undo": "uncomplete", "id": a["id"]})
             elif op == "reschedule":
                 batch.append({"undo": "reschedule", "id": a["id"], "day": refs.get(a["id"], {}).get("day")})
-        with self.lock:
-            self.state["last_batch"] = batch
-            self._save()
+        return batch
 
     def undo(self):
         batch = self.state.get("last_batch") or []
@@ -432,6 +492,11 @@ class WeChat:
                     self.store.update_item(b["id"], {"done": False})
                 elif b["undo"] == "reschedule":
                     self.store.update_item(b["id"], {"day": b.get("day")})
+                elif b["undo"] == "restore_item":
+                    self.store.update_item(b["id"], b["prev"])
+                elif b["undo"] == "restore_scores":
+                    with self.store.conn() as c:
+                        c.execute("UPDATE day_scores SET data=? WHERE day=?", (json.dumps(b["prev"], ensure_ascii=False), b["day"]))
             except KeyError:
                 pass
         with self.lock:

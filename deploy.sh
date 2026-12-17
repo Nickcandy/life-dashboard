@@ -8,7 +8,7 @@ REMOTE=/opt/life-dashboard
 STAMP=$(date +%Y%m%d-%H%M%S)
 cd "$(dirname "$0")"
 
-FILES=(server.py store.py ai.py wechat.py backup.py invest.py static/app.html static/practice.js static/guitar.js static/invest.js static/year.js static/games.js static/manifest.json)
+FILES=(server.py store.py ai.py wechat.py backup.py invest.py notes.py assistant.py static/app.html static/practice.js static/guitar.js static/invest.js static/year.js static/games.js static/ask.js static/manifest.json)
 
 echo "==> 备份服务器代码和数据到 $REMOTE/backups/$STAMP"
 ssh "${SSH_OPTS[@]}" "$TARGET" "set -e; cd $REMOTE; sudo mkdir -p backups/$STAMP/static;

@@ -83,43 +83,103 @@ def parse_json(text):
         raise
 
 
-def _post(body, key):
-    req = urllib.request.Request(api_url(), data=json.dumps(body).encode(), method="POST", headers={
+def _post(body, key, url=None):
+    req = urllib.request.Request(url or api_url(), data=json.dumps(body).encode(), method="POST", headers={
         "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
     with urllib.request.urlopen(req, timeout=180) as resp:
         return json.loads(resp.read())
 
 
-def chat_json(system, user, temperature=0.2, max_tokens=1500):
-    key = api_key()
-    if not key:
+def providers():
+    """Gateway first (if AI_API_KEY is set), DeepSeek as automatic fallback (if its key is set)."""
+    out = []
+    if _custom():
+        out.append({"name": model(), "url": api_url(), "key": setting("AI_API_KEY"), "model": model(),
+                    "gpt": model().startswith(("gpt", "o1", "o3", "o4"))})
+    ds = setting("DEEPSEEK_API_KEY")
+    if ds:
+        url = setting("DEEPSEEK_API_URL", default="https://api.deepseek.com/chat/completions")
+        out.append({"name": "DeepSeek", "url": url, "key": ds, "model": setting("DEEPSEEK_MODEL", default="deepseek-chat"), "gpt": False})
+    return out
+
+
+def _complete(messages, max_tokens=1500, temperature=0.2, json_mode=False, tools=None):
+    provs = providers()
+    if not provs:
         raise AIError("还没有配置 AI 的 API key")
-    body = {
-        "model": model(),
-        "messages": [{"role": "system", "content": system + "\n\n只输出一个 JSON 对象，不要任何其他文字。"},
-                     {"role": "user", "content": user}],
-        "response_format": {"type": "json_object"},
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    try:
+    err = None
+    for p in provs:
+        if p["gpt"]:
+            body = {"model": p["model"], "messages": messages, "max_completion_tokens": max(4000, max_tokens * 3),
+                    "reasoning_effort": setting("AI_REASONING", default="low")}
+        else:
+            body = {"model": p["model"], "messages": messages, "max_tokens": max_tokens, "temperature": temperature}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        if tools:
+            body["tools"] = tools
         try:
-            payload = _post(body, key)
+            try:
+                return _post(body, p["key"], p["url"])["choices"][0]["message"]
+            except urllib.error.HTTPError as exc:
+                if exc.code != 400:
+                    raise
+                # 有的模型不认 json 模式 / reasoning_effort / temperature：去掉再试一次
+                body = {k: v for k, v in body.items() if k not in ("response_format", "reasoning_effort", "temperature")}
+                return _post(body, p["key"], p["url"])["choices"][0]["message"]
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:300]
-            if exc.code != 400:
-                raise AIError(f"AI 接口返回 {exc.code}：{detail}") from exc
-            # GPT 等推理模型：不收 temperature / max_tokens，思考也占 token；JSON 靠提示词约束
-            body = {"model": body["model"], "messages": body["messages"], "max_completion_tokens": max(4000, max_tokens * 3)}
-            payload = _post(body, key)
-    except urllib.error.HTTPError as exc:
-        raise AIError(f"AI 接口返回 {exc.code}：{exc.read().decode('utf-8', 'replace')[:300]}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise AIError(f"连不上 AI 接口：{exc}") from exc
+            err = f"{p['name']} 返回 {exc.code}：{exc.read().decode('utf-8', 'replace')[:200]}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            err = f"连不上 {p['name']}：{exc}"
+        except (KeyError, IndexError, TypeError, ValueError):
+            err = f"{p['name']} 返回的内容无法解析"
+    raise AIError(err)
+
+
+def chat_json(system, user, temperature=0.2, max_tokens=1500):
+    msg = _complete([{"role": "system", "content": system + "\n\n只输出一个 JSON 对象，不要任何其他文字。"},
+                     {"role": "user", "content": user}], max_tokens, temperature, json_mode=True)
     try:
-        return parse_json(payload["choices"][0]["message"]["content"])
-    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+        return parse_json(msg.get("content"))
+    except (TypeError, json.JSONDecodeError) as exc:
         raise AIError("AI 返回的内容无法解析") from exc
+
+
+def embed_enabled():
+    """Embeddings only through a custom gateway (DeepSeek has none)."""
+    return _custom()
+
+
+def _base_url():
+    return api_url()[: -len("/chat/completions")]
+
+
+def embed(texts):
+    key = api_key()
+    if not key or not embed_enabled():
+        raise AIError("没有可用的向量模型")
+    body = {"model": setting("AI_EMBED_MODEL", default="text-embedding-3-small"), "input": [t[:6000] for t in texts],
+            "dimensions": 512}
+    req = urllib.request.Request(_base_url() + "/embeddings", data=json.dumps(body).encode(), method="POST", headers={
+        "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read())["data"]
+    except urllib.error.HTTPError as exc:
+        raise AIError(f"向量接口返回 {exc.code}：{exc.read().decode('utf-8', 'replace')[:200]}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise AIError(f"连不上向量接口：{exc}") from exc
+    out = []
+    for d in sorted(data, key=lambda d: d["index"]):
+        v = d["embedding"]
+        n = sum(x * x for x in v) ** 0.5 or 1
+        out.append([x / n for x in v])
+    return out
+
+
+def chat(messages, tools=None, max_tokens=3000):
+    """One chat-completions call with optional tools; returns the assistant message dict."""
+    return _complete(messages, max_tokens, 0.3, tools=tools)
 
 
 def calendar_hint(t):
