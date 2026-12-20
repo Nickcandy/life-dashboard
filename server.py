@@ -13,6 +13,7 @@ import ai
 import assistant
 import invest
 import notes
+import plans
 import wechat
 from store import Store, parse_day, today
 
@@ -27,7 +28,7 @@ WECHAT = wechat.WeChat(STORE, DB_PATH.parent, INVEST, ASSISTANT)
 
 # The single-page app answers these paths (old bookmarks included).
 APP_PATHS = {"/", "/index.html", "/app.html", "/mobile.html", "/today", "/fragment.html", "/calendar.html"}
-STATIC_FILES = {"manifest.json", "icon-180.png", "icon-512.png", "practice.js", "guitar.js", "invest.js", "year.js", "games.js", "ask.js"}
+STATIC_FILES = {"manifest.json", "icon-180.png", "icon-512.png", "practice.js", "guitar.js", "invest.js", "year.js", "games.js", "ask.js", "plans.js"}
 CONTENT_TYPES = {".js": "application/javascript; charset=utf-8", ".json": "application/manifest+json; charset=utf-8",
                  ".png": "image/png", ".html": "text/html; charset=utf-8"}
 
@@ -131,6 +132,8 @@ class Handler(BaseHTTPRequestHandler):
         bundle = STORE.day_bundle(parse_day(q.get("d"), today()))
         bundle["ai"] = ai.enabled()
         if bundle["day"] == bundle["today"]:
+            bundle["plans"] = STORE.plans.list(parse_day(bundle["day"]))
+            bundle["plan_wechat"] = WECHAT.connected()
             try:
                 bundle["invest"] = [a for a in INVEST.alerts() if a["kind"] in ("sell", "review", "buy", "todo")]
             except Exception:  # investing must never break the day view
@@ -138,6 +141,29 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(bundle)
 
     # ---------- AI ----------
+    def api_plan(self, q, pid=None):
+        self.send_json(STORE.plans.save(self.body(), today(), pid))
+
+    def api_check(self, q, pid):
+        p = self.body()
+        day = today()
+        if p.get("day") != str(day):
+            raise ValueError("日期已变化，请刷新今天页")
+        self.send_json(STORE.plans.check(pid, day, p.get("done")))
+
+    def api_plan_draft(self, q):
+        text = str(self.body().get("text", "")).strip()
+        if not 1 <= len(text) <= 500:
+            raise ValueError("请用 500 字以内描述一条计划")
+        draft = ai.chat_json(
+            '提取单条打卡计划 {"title":"任务原名","target":0,"morning":"","evening":""}。'
+            'target 每日为0，每周为1到7天。只提取明确给出的提醒时间，24小时HH:MM，'
+            '中午前 morning，之后 evening。禁止推断用药安排、剂量或添加建议。'
+            '多个任务、一天多次打卡或频次不明确请返回空对象。', text)
+        if not draft:
+            raise ValueError("请写明一条任务和频次，多次打卡请分别创建")
+        self.send_json(plans.validate(draft))
+
     def api_ai_organize(self, q):
         text = str(self.body().get("text", "")).strip()[:4000]
         if not text:
@@ -426,6 +452,10 @@ class Handler(BaseHTTPRequestHandler):
 
 ID = r"(\d+)"
 ROUTES = [
+    (r"/api/plans", "POST", Handler.api_plan),
+    (r"/api/plans/draft", "POST", Handler.api_plan_draft),
+    (rf"/api/plans/{ID}", "PUT", Handler.api_plan),
+    (rf"/api/plans/{ID}/check", "PUT", Handler.api_check),
     (r"/api/day", "GET", Handler.api_day),
     (r"/api/range", "GET", Handler.api_range),
     (r"/api/items", "POST", Handler.api_item_create),

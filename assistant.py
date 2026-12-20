@@ -5,6 +5,8 @@ investment, myMD notes). Used by WeChat and the web chat panel.
     a.ask("上周我睡得怎么样？", history=[...]) -> {"answer", "writes", "tools", "seconds"}
 """
 import json
+import re
+from copy import copy
 import time
 from datetime import datetime, timedelta
 
@@ -13,6 +15,12 @@ from store import TZ, parse_day, today, week_start
 
 WEEKDAYS = "一二三四五六日"
 MAX_ROUNDS = 8
+
+
+def tool_markup(text):
+    compact = re.sub(r"[\s|｜_]", "", str(text)).lower()
+    return any(tag in compact for tag in ("<dsml", "</dsml", "<toolcall", "</toolcall",
+                                          "<functioncall", "<invokename=", "<parametername="))
 
 SYSTEM = """你是用户的私人助理，接在他自己的"生活工作台"里。工作台里有：待办/日程/购物清单、每天的总结和随手记、每日打分、每周目标和周回顾、
 投资（持仓、他自己写的投资规则、逻辑卡、交易和噪音日志），以及他 Obsidian 笔记库 myMD 的全文。
@@ -32,6 +40,8 @@ STR = {"type": "string"}
 DAY = {"type": "string", "description": "YYYY-MM-DD"}
 
 TOOLS = [
+    ("daily_plans", "查询每日计划、今天打卡和本周进度。target=0 表示每天。创建或调整重复计划请引导到今天页每日计划的 AI 填写，不要代建普通待办。",
+     {"type": "object", "properties": {}}),
     ("overview", "今天的概况：日期、今天/明天的日程待办、过期未完成、未排期、本周目标、今天的打分。", S()),
     ("find_items", "查待办/日程/购物清单。可按关键词、日期范围、类型、状态过滤。返回 id，后续改动要用。",
      S(keyword=STR, **{"from": DAY, "to": DAY}, kind={"type": "string", "enum": ["todo", "event", "shopping"]},
@@ -97,22 +107,38 @@ class Assistant:
 
     # ---------- main loop ----------
     def ask(self, text, history=None, channel="web"):
+        # Keep writes and undo records isolated across web and WeChat requests.
+        return copy(self)._ask(text, history, channel)
+
+    def _ask(self, text, history, channel):
         t0 = time.time()
         now = datetime.now(TZ)
         sys = SYSTEM + f"\n\n现在是 {now:%Y-%m-%d %H:%M}（周{WEEKDAYS[now.weekday()]}，上海时间）。你是模型 {ai.model()}。\n日历：\n{calendar(today())}"
         if channel == "web":
             sys += "\n（这次是在网页里聊，可以用简单的 Markdown 列表，但仍然不要用表格。）"
+        sys += "\n查询每日计划、打卡或今天的任务先查工作台的 daily_plans 和 overview，除非明确指定笔记，否则不要去笔记库找今日任务。"
         msgs = [{"role": "system", "content": sys}]
         for h in (history or [])[-10:]:
-            if h.get("role") in ("user", "assistant") and h.get("content"):
+            if h.get("role") in ("user", "assistant") and h.get("content") and not tool_markup(h["content"]):
                 msgs.append({"role": h["role"], "content": _clip(h["content"], 3000)})
         msgs.append({"role": "user", "content": text})
         self.writes, used = [], []
         answer = ""
+        retried = False
         for rnd in range(MAX_ROUNDS + 1):
             last = rnd == MAX_ROUNDS
             msg = ai.chat(msgs, None if last else TOOL_SPECS)
             calls = msg.get("tool_calls") or []
+            if tool_markup(msg.get("content")):
+                if calls:
+                    msg = dict(msg, content="")
+                elif not retried and not last and not self.writes:
+                    retried = True
+                    msgs.append({"role": "system", "content": "上次格式错误。请使用结构化 tool_calls 调用工具，正文只写给用户的自然语言。"})
+                    continue
+                else:
+                    answer = "工具返回格式异常，请稍后重试。" if not self.writes else "已执行写入，请核对下方记录。"
+                    break
             if not calls:
                 answer = (msg.get("content") or "").strip()
                 break
@@ -127,7 +153,7 @@ class Assistant:
                     args = {}
                 used.append(name)
                 try:
-                    out = getattr(self, "t_" + name)(**args) if hasattr(self, "t_" + name) else {"error": "没有这个工具"}
+                    out = getattr(self, "t_" + name)(**args) if name in {t[0] for t in TOOLS} else {"error": "没有这个工具"}
                 except Exception as exc:  # noqa: BLE001 — tool errors go back to the model
                     out = {"error": str(exc)[:300]}
                 msgs.append({"role": "tool", "tool_call_id": c["id"], "content": _clip(json.dumps(out, ensure_ascii=False, default=str), 9000)})
@@ -135,10 +161,13 @@ class Assistant:
                 "seconds": round(time.time() - t0, 1)}
 
     # ---------- read tools ----------
+    def t_daily_plans(self):
+        return [p for p in self.store.plans.list(today()) if p["active"]]
+
     def t_overview(self):
         b = self.store.day_bundle(today())
         it = lambda xs: [{"id": x["id"], "kind": x["kind"], "title": x["title"], "day": x["day"], "time": x["time"], "done": bool(x["done"])} for x in xs]
-        return {"today": b["day"], "items": it(b["items"]), "tomorrow": it(b["tomorrow"]), "overdue": it(b["overdue"]),
+        return {"daily_plans": self.t_daily_plans(), "today": b["day"], "items": it(b["items"]), "tomorrow": it(b["tomorrow"]), "overdue": it(b["overdue"]),
                 "unscheduled": it(b["unscheduled"][:20]), "unscheduled_total": len(b["unscheduled"]),
                 "shopping": [x["title"] for x in b["shopping"] if not x["done"]],
                 "goals": [{"text": g["text"], "done": bool(g["done"])} for g in b["goals"]],

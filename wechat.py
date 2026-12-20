@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import ai
+import plan_chat
 from assistant import looks_like_question
 from store import TZ, today
 
@@ -37,7 +38,8 @@ HELP = ("直接发给我想记的事就行，比如：\n"
         "「明天下午3点开会」「买酱油」「看 section 的事做完了」「今天网球很累」\n\n"
         "也可以直接问我：「上周我睡得怎么样？」「我笔记里怎么写 Kafka 重平衡的？」「按我的规则医药 ETF 现在该怎么办？」"
         "「把明天的会挪到周五」——我会去查你的记录、打分、投资和笔记再回答，接着追问「那上上周呢」也行。\n\n"
-        "指令：今天 / 明天 / 总结 / 周报 / 投资 / 打分 7 / 撤销 / 练一下 / 帮助")
+        "指令：今天 / 明天 / 总结 / 周报 / 投资 / 打分 7 / 撤销 / 练一下 / 帮助\n"
+        "每日计划 / 打卡 编号 / 取消打卡 编号")
 
 
 class ILinkError(Exception):
@@ -251,6 +253,10 @@ class WeChat:
         now = now or datetime.now(TZ)
         hm, day = now.strftime("%H:%M"), now.date().isoformat()
         sent = self.state.setdefault("sent", {})
+        try:
+            self.store.plans.notify(now, self.send)
+        except Exception as exc:
+            self.status["last_error"] = f"每日计划提醒失败：{exc}"
         slots = [("morning", MORNING, self.morning_text), ("evening", EVENING, self.evening_text)]
         if now.weekday() == 6:
             slots.append(("weekly", WEEKLY, lambda: self.weekly_text(generate=True)))
@@ -300,8 +306,38 @@ class WeChat:
         now = now or datetime.now(TZ)
         return (now - timedelta(hours=4)).date().isoformat()  # 00:00–04:00 still counts as "tonight"
 
+    def check_plan(self, plan, day, done):
+        try:
+            result = self.store.plans.check(plan["id"], day, done)
+        except ValueError as exc:
+            return str(exc)
+        if result["changed"]:
+            with self.lock:
+                self.state["last_batch"] = [{"undo": "plan", "id": plan["id"],
+                                             "day": str(day), "done": not done}]
+                self._save()
+        status = "已打卡" if done else "未打卡"
+        note = "回复「撤销」可恢复。" if result["changed"] else "状态未变。"
+        return f"{plan['title']} · 今天{status}。{note}"
+
     def handle_text(self, text):
         cmd = text.strip().strip("。.!！?？").lower()
+        day = today()
+        rows = self.store.plans.list(day)
+        active = [p for p in rows if p["active"]]
+        match = re.fullmatch(r"(取消打卡|打卡)\s*([0-9]{1,12})", text.strip().rstrip("。.!！"))
+        if match:
+            plan = next((p for p in active if p["id"] == int(match[2])), None)
+            if not plan:
+                return "请发送「每日计划」核对编号。"
+            return self.check_plan(plan, day, match[1] == "打卡")
+        if cmd in ("每日计划", "打卡", "取消打卡"):
+            return plan_chat.listing(active) if active else "请先在今天页添加计划。"
+        result = plan_chat.status_or_match(text, active)
+        if isinstance(result, dict):
+            return self.check_plan(result, day, True)
+        if result:
+            return result
         if cmd in ("帮助", "help", "菜单"):
             return HELP
         if cmd in ("今天", "今日", "今天安排"):
@@ -482,7 +518,14 @@ class WeChat:
             return "没有可以撤销的。"
         for b in batch:
             try:
-                if b["undo"] == "delete_item":
+                if b["undo"] == "plan":
+                    if b["day"] != str(today()):
+                        return "这条打卡已跨天，未修改。"
+                    try:
+                        self.store.plans.check(b["id"], today(), b["done"])
+                    except ValueError as exc:
+                        return str(exc)
+                elif b["undo"] == "delete_item":
                     self.store.delete_item(b["id"])
                 elif b["undo"] == "delete_goal":
                     self.store.delete_goal(b["id"])

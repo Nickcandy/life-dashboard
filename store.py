@@ -6,9 +6,11 @@ once on first start and then left untouched as a backup.
 """
 import json
 import sqlite3
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from plans import Plans
 
 TZ = ZoneInfo("Asia/Shanghai")
 ITEM_KINDS = {"todo", "event", "shopping"}
@@ -130,9 +132,15 @@ class Store:
         self.db_path = Path(db_path)
         self.root = Path(root)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.conn() as c:
+        with self.transaction() as c:
             c.executescript(SCHEMA)
         self.migrate_legacy()
+        self.plans = Plans(self.transaction)
+
+    @contextmanager
+    def transaction(self):
+        with closing(self.conn()) as c, c:
+            yield c
 
     def conn(self):
         c = sqlite3.connect(self.db_path)
@@ -141,7 +149,7 @@ class Store:
 
     # ---------- legacy import ----------
     def migrate_legacy(self):
-        with self.conn() as c:
+        with self.transaction() as c:
             if c.execute("SELECT 1 FROM meta WHERE key='legacy_import'").fetchone():
                 return
             data = self._read_json(self.root / "calendar-data.json", {})
